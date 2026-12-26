@@ -1,51 +1,39 @@
-name: CI
+name: tests
 
 on:
   push:
-    branches: [main]
   pull_request:
-    branches: [main]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
 
 jobs:
   test:
-    name: Backend tests + lint + JS syntax
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: nyvexa
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nyvexa"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      NYVEXA_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/nyvexa
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt ruff
-
-      - name: Ruff lint (backend)
-        run: ruff check backend/
-
-      - name: Test suite (72 tests, mocked LLM/search, no network)
-        run: python -m pytest backend/tests/ -q
-
-      - name: JS syntax check (frontend)
-        run: |
-          for f in frontend/js/main.js frontend/js/chat.js frontend/js/history.js frontend/js/streaming.js frontend/js/api.js frontend/js/voice.js; do
-            [ -f "$f" ] && node --check "$f"
-          done
+          node-version: "22"
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest backend/tests tests/e2e -q
+      - run: node --test frontend/tests/streaming.test.mjs
+      - run: python -m compileall -q backend tests
+      - run: ruff check backend tests

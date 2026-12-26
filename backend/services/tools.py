@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
+import hmac
 import json
+import math
 import operator
+import os
 import subprocess
+import sys
 import tempfile
+import time
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from backend.core.config import get_settings
 from backend.services import rag as rag_service
@@ -105,17 +114,32 @@ _ALLOWED_OPS = {
 
 
 def _eval_node(node: ast.AST) -> float:
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return node.value
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return _bounded_number(node.value)
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_OPS:
-        return _ALLOWED_OPS[type(node.op)](_eval_node(node.left), _eval_node(node.right))
+        left, right = _eval_node(node.left), _eval_node(node.right)
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > 1000 or (isinstance(left, int) and right > 0
+                                    and left.bit_length() * right > 4096):
+                raise ValueError("Exponent exceeds calculation limit")
+        return _bounded_number(_ALLOWED_OPS[type(node.op)](left, right))
     if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_OPS:
-        return _ALLOWED_OPS[type(node.op)](_eval_node(node.operand))
+        return _bounded_number(_ALLOWED_OPS[type(node.op)](_eval_node(node.operand)))
     raise ValueError("Unsupported expression")
+
+
+def _bounded_number(value):
+    if isinstance(value, int) and value.bit_length() <= 4096:
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    raise ValueError("Result exceeds calculation limit")
 
 
 def calculator(expression: str) -> str:
     try:
+        if len(expression) > 512:
+            raise ValueError("Expression is too long")
         tree = ast.parse(expression.strip(), mode="eval")
         result = _eval_node(tree.body)
         return json.dumps({"result": result})
@@ -187,6 +211,8 @@ def _sandbox_limits() -> None:
 
 
 def run_python(code: str) -> str:
+    if len(code) > 16000:
+        return json.dumps({"error": "Code exceeds size limit"})
     lowered = code.lower()
     for bad in _FORBIDDEN:
         if bad in lowered:
@@ -198,18 +224,39 @@ def run_python(code: str) -> str:
     reason = _ast_reject(tree)
     if reason:
         return json.dumps({"error": f"Blocked: {reason}"})
+    runner_url = os.getenv("NYVEXA_RUNNER_URL", "").strip()
+    runner_secret = os.getenv("NYVEXA_RUNNER_SECRET", "").strip()
+    if runner_url:
+        if not runner_secret:
+            return json.dumps({"error": "Isolated Python runner is misconfigured"})
+        stamp, nonce = str(int(time.time())), uuid.uuid4().hex
+        signature = hmac.new(runner_secret.encode(),
+                             f"{stamp}.{nonce}.".encode() + code.encode(), hashlib.sha256).hexdigest()
+        try:
+            response = httpx.post(runner_url.rstrip("/") + "/run", content=code,
+                                  headers={"X-Nyvexa-Time": stamp, "X-Nyvexa-Nonce": nonce,
+                                           "X-Nyvexa-Signature": signature}, timeout=PY_TIMEOUT + 3)
+            response.raise_for_status()
+            return json.dumps(response.json())
+        except (httpx.HTTPError, ValueError):
+            return json.dumps({"error": "Isolated Python runner request failed"})
+    if os.getenv("NYVEXA_PYTHON_RUNNER", "docker") != "local-dev":
+        return _run_python_container(code)
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "snippet.py"
         script.write_text(code, encoding="utf-8")
         try:
             proc = subprocess.run(
-                ["python3", "-I", str(script)],
+                [sys.executable, "-I", str(script)],
                 capture_output=True,
                 text=True,
                 timeout=PY_TIMEOUT,
                 cwd=tmp,
-                env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
-                preexec_fn=_sandbox_limits,
+                env={"PYTHONDONTWRITEBYTECODE": "1", **(
+                    {"SystemRoot": os.environ["SystemRoot"]}
+                    if os.name == "nt" and "SystemRoot" in os.environ else {}
+                )},
+                preexec_fn=_sandbox_limits if os.name == "posix" else None,
             )
         except subprocess.TimeoutExpired:
             return json.dumps({"error": "Timeout after 8s"})
@@ -222,6 +269,20 @@ def run_python(code: str) -> str:
                 "returncode": proc.returncode,
             }
         )
+
+
+def _run_python_container(code: str) -> str:
+    """Run without host mounts, network access or privileges. Fail closed if unavailable."""
+    try:
+        from backend.services.python_runner_exec import run_container
+
+        result = run_container(code, os.getenv("NYVEXA_PYTHON_IMAGE", "python:3.12-slim"),
+                               timeout=PY_TIMEOUT)
+        return json.dumps(result)
+    except OSError:
+        return json.dumps({
+            "error": "Isolated Python runner unavailable. Configure Docker and the Python image."
+        })
 
 
 async def execute_tool(name: str, arguments: dict[str, Any]) -> str:
@@ -250,7 +311,7 @@ async def execute_tool(name: str, arguments: dict[str, Any]) -> str:
             return calculator(arguments.get("expression") or "0")
 
         if name == "run_python":
-            return run_python(arguments.get("code") or "pass")
+            return await asyncio.to_thread(run_python, arguments.get("code") or "pass")
 
         if name == "rag_search":
             query = (arguments.get("query") or "").strip()

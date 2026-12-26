@@ -1,6 +1,6 @@
 /* Nyvexa service worker — app shell cache, network-first for API. */
 
-const CACHE = "nyvexa-v4";
+const CACHE = "nyvexa-v5";
 const SHELL = [
   "/",
   "/static/css/theme.css",
@@ -29,7 +29,7 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("nyvexa-") && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

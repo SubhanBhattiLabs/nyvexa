@@ -267,6 +267,19 @@ class TestRateLimiting:
         asyncio.run(dispatch(None))
         assert captured == ["user:user-abc", "ip:9.9.9.1"]
 
+    def test_redis_rejected_calls_do_not_extend_window(self):
+        from backend.core.rate_limit import RateLimiter
+
+        class FakeRedis:
+            def eval(self, script, keys, key, cutoff, now, member, maximum, expiry):
+                assert "ZADD" in script and "ZCARD" in script
+                assert maximum == 1
+                return 0
+
+        limiter = RateLimiter(1)
+        limiter._redis = FakeRedis()
+        assert limiter.allow("ip:one") is False
+
 
 class TestBodyLimit:
     def test_oversized_body_413(self, client):
@@ -300,6 +313,8 @@ class TestFetcherSSRF:
             "file:///etc/passwd",
             "ftp://1.1.1.1/x",
             "http://user@8.8.8.8/",
+            "http://8.8.8.8:invalid/",
+            "http://8.8.8.8:99999/",
         ],
     )
     def test_blocked_targets(self, url):
@@ -330,7 +345,8 @@ class TestRunPythonSandbox:
 
         assert '"error"' in run_python(code)
 
-    def test_legit_code_runs(self):
+    def test_legit_code_runs(self, monkeypatch):
+        monkeypatch.setenv("NYVEXA_PYTHON_RUNNER", "local-dev")
         import json as _json
 
         from backend.services.tools import run_python

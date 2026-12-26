@@ -180,7 +180,7 @@ async def _event_stream(req: ChatRequest, request: Request) -> AsyncIterator[str
         conv = db.create_conversation(user_id=user_id, title=message[:60], model=req.model, mode=mode)
         conv_id = conv["id"]
 
-    db.add_message(conv_id, "user", message, mode=mode)
+    user_message = db.add_message(conv_id, "user", message, mode=mode)
 
     # RAG context for chat mode
     rag_context = ""
@@ -203,10 +203,6 @@ async def _event_stream(req: ChatRequest, request: Request) -> AsyncIterator[str
         try:
             if mode == "compare":
                 models = (req.compare_models or [])[:2]
-                await emit(
-                    "meta",
-                    {"mode": mode, "models": models, "conversation_id": conv_id},
-                )
                 use_mode = req.mode if req.mode in {"chat", "research", "agent"} else "chat"
                 slot_texts: dict[str, list[str]] = {"a": [], "b": []}
 
@@ -240,17 +236,22 @@ async def _event_stream(req: ChatRequest, request: Request) -> AsyncIterator[str
                         {"mode": "compare", "slot": slot, "model": model_id},
                     )
 
-                await asyncio.gather(
+                results = await asyncio.gather(
                     run_slot("a", models[0]),
                     run_slot("b", models[1]),
                     return_exceptions=True,
                 )
+                for slot, result in zip(("a", "b"), results, strict=True):
+                    if isinstance(result, BaseException):
+                        logger.warning("compare slot %s failed: %s", slot, result)
+                        await emit("error", {"slot": slot, "message": f"Model {slot.upper()} failed."})
                 combined = "\n\n".join(
                     f"### {m}\n{''.join(slot_texts[s])}"
                     for s, m in zip(("a", "b"), models, strict=False)
                 )
-                db.add_message(conv_id, "assistant", combined.strip(), mode="compare")
-                await emit("done", {"mode": "compare", "conversation_id": conv_id})
+                saved = db.add_message(conv_id, "assistant", combined.strip(), mode="compare")
+                await emit("done", {"mode": "compare", "conversation_id": conv_id,
+                                    "assistant_message_id": saved["id"]})
                 return
 
             # Single-model modes (meta already yielded to the client above)
@@ -262,7 +263,8 @@ async def _event_stream(req: ChatRequest, request: Request) -> AsyncIterator[str
                     buffer.append(data["text"])
                 if event == "done" and data.get("usage"):
                     usage.update(data["usage"])
-                await emit(event, data)
+                if event != "done":
+                    await emit(event, data)
 
             await _run_single(
                 mode, client, settings, message, history, req.model, collect,
@@ -271,9 +273,11 @@ async def _event_stream(req: ChatRequest, request: Request) -> AsyncIterator[str
 
             full_text = "".join(buffer)
             meta = {"usage": usage} if usage else {}
-            db.add_message(conv_id, "assistant", full_text, mode=mode, meta=meta)
+            saved = db.add_message(conv_id, "assistant", full_text, mode=mode, meta=meta)
             if conv_id:
                 db.touch_conversation(conv_id)
+            await emit("done", {"mode": mode, "usage": usage,
+                                "assistant_message_id": saved["id"]})
             # Learn durable facts about the user in the background (best-effort)
             if user_id and full_text:
                 _spawn(extract_memories(client, settings, user_id, message, full_text))
@@ -302,6 +306,7 @@ async def _event_stream(req: ChatRequest, request: Request) -> AsyncIterator[str
             "mode": mode,
             "model": req.model or settings.default_model,
             "conversation_id": conv_id,
+            "user_message_id": user_message["id"],
             **({"auto_reason": auto_reason} if auto_reason else {}),
             **({"models": req.compare_models} if mode == "compare" else {}),
         },

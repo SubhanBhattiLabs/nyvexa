@@ -806,6 +806,12 @@ body:not(:has(#welcome)) .header__tools {
 @media (max-width: 560px) {
   /* header can't fit tools + model pill on one row — hide the settings gear */
   body:not(:has(#welcome)) .header .header__tools {
-    display: none;
+    display: flex;
   }
+  .header { flex-wrap: wrap; height: auto; min-height: 48px; }
+  .composer__tools { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }

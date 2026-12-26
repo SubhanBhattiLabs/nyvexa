@@ -25,6 +25,7 @@ export function toast(message, type = "info") {
   let node = $(".toast");
   if (!node) {
     node = el("div", "toast");
+    node.setAttribute("role", "status");
     document.body.appendChild(node);
   }
   node.textContent = message;
