@@ -13,11 +13,13 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 DATA_DIR = Path(os.getenv("NYVEXA_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "nyvexa.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 # OWASP 2023 PBKDF2-SHA256 recommendation: 600,000 iterations.
 # Stored hashes embed their iteration count, so this can be raised freely —
@@ -44,6 +46,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conv_user ON conversations(user_id, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     conv_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -75,6 +78,12 @@ CREATE TABLE IF NOT EXISTS rag_chunks (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON rag_chunks(file_id);
+CREATE TABLE IF NOT EXISTS rag_embeddings (
+    chunk_id TEXT NOT NULL REFERENCES rag_chunks(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    vector_json TEXT NOT NULL,
+    PRIMARY KEY (chunk_id, model)
+);
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -85,7 +94,53 @@ CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
 """
 
 
-def _connect() -> sqlite3.Connection:
+_pg_pool = None
+_pg_pool_lock = Lock()
+
+
+def _postgres_pool(url):
+    global _pg_pool
+    with _pg_pool_lock:
+        if _pg_pool is None:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+
+            _pg_pool = ConnectionPool(url, min_size=1, max_size=10,
+                                     kwargs={"row_factory": dict_row}, open=True)
+        return _pg_pool
+
+
+class PostgresConnection:
+    """Small adapter for the parameterized SQL shared with SQLite."""
+
+    def __init__(self, url: str):
+        self.pool = _postgres_pool(url)
+        self.connection = self.pool.getconn()
+
+    def execute(self, sql, params=()):
+        sql = sql.replace("?", "%s")
+        if sql.startswith("INSERT OR IGNORE INTO"):
+            sql = sql.replace("INSERT OR IGNORE INTO", "INSERT INTO", 1) + " ON CONFLICT DO NOTHING"
+        return self.connection.execute(sql, params)
+
+    def executescript(self, script):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement)
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def close(self):
+        self.pool.putconn(self.connection)
+
+
+def _connect() -> sqlite3.Connection | PostgresConnection:
+    if DATABASE_URL:
+        return PostgresConnection(DATABASE_URL)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -94,7 +149,7 @@ def _connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def get_db() -> Iterator[sqlite3.Connection]:
+def get_db() -> Iterator[sqlite3.Connection | PostgresConnection]:
     conn = _connect()
     try:
         yield conn
@@ -194,6 +249,14 @@ def _migrate_legacy(db: sqlite3.Connection) -> None:
 
 
 def init_db() -> None:
+    if DATABASE_URL:
+        # PostgreSQL uses double precision for Unix timestamps.
+        schema = _SCHEMA.replace(" COLLATE NOCASE", "").replace(" REAL", " DOUBLE PRECISION")
+        with get_db() as db:
+            db.executescript(schema)
+            db.execute("DELETE FROM auth_tokens WHERE expires_at IS NOT NULL AND expires_at < ?",
+                       (time.time(),))
+        return
     with get_db() as db:
         try:
             db.executescript(_SCHEMA)
@@ -284,7 +347,7 @@ def create_user(
 def get_user_by_email(email: str) -> dict[str, Any] | None:
     with get_db() as db:
         row = db.execute(
-            "SELECT * FROM users WHERE email=?", (email.strip().lower(),)
+            "SELECT * FROM users WHERE LOWER(email)=LOWER(?)", (email.strip(),)
         ).fetchone()
         return dict(row) if row else None
 
@@ -544,6 +607,26 @@ def all_chunks(user_id: str) -> list[dict[str, Any]]:
             (user_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def chunk_embeddings(user_id: str, model: str) -> dict[str, list[float]]:
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT e.chunk_id, e.vector_json FROM rag_embeddings e "
+            "JOIN rag_chunks c ON c.id=e.chunk_id JOIN rag_files f ON f.id=c.file_id "
+            "WHERE f.user_id=? AND e.model=?", (user_id, model),
+        ).fetchall()
+        return {r["chunk_id"]: json.loads(r["vector_json"]) for r in rows}
+
+
+def save_chunk_embeddings(user_id: str, model: str, vectors: dict[str, list[float]]) -> None:
+    with get_db() as db:
+        for chunk_id, vector in vectors.items():
+            db.execute(
+                "INSERT OR IGNORE INTO rag_embeddings (chunk_id, model, vector_json) "
+                "SELECT c.id, ?, ? FROM rag_chunks c JOIN rag_files f ON f.id=c.file_id "
+                "WHERE c.id=? AND f.user_id=?", (model, json.dumps(vector), chunk_id, user_id),
+            )
 
 
 # ---------- long-term user memory ----------

@@ -65,6 +65,7 @@ async def stream_agent(
         last_err = None
         from openai import APIError
 
+        from backend.core.metrics import record_provider, record_usage
         from backend.services.llm import _candidates, create_client
 
         for provider, candidate in _candidates(settings, chosen):
@@ -72,6 +73,7 @@ async def stream_agent(
                 continue
             if not settings.openrouter_configured and provider == "openrouter":
                 continue
+            cli = None
             try:
                 cli = create_client(settings, provider=provider, model=candidate)
                 response = await cli.chat.completions.create(
@@ -81,15 +83,28 @@ async def stream_agent(
                     temperature=0.4,
                     max_tokens=2048,
                     stream=False,
+                    timeout=getattr(settings, "control_timeout", 25.0),
                 )
+                record_provider(provider, True)
+                if getattr(response, "usage", None):
+                    record_usage({
+                        "prompt_tokens": response.usage.prompt_tokens,
+                        "completion_tokens": response.usage.completion_tokens,
+                    })
                 chosen = candidate
                 break
             except APIError as exc:
+                record_provider(provider, False)
                 last_err = exc
                 continue
             except Exception as exc:
+                record_provider(provider, False)
                 last_err = exc
                 continue
+            finally:
+                close = getattr(cli, "close", None)
+                if close:
+                    await close()
         if response is None:
             raise last_err or RuntimeError("All models failed")
         choice = response.choices[0]

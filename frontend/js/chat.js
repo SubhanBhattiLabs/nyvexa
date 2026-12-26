@@ -78,6 +78,7 @@ export class ChatApp {
 
   newChat() {
     this.history = [];
+    this.current = null;
     this.conversationId = null;
     this.busy = false;
     this.lastAssistantText = "";
@@ -376,9 +377,22 @@ export class ChatApp {
     });
   }
 
-  #editMessage(msg, text) {
+  async #editMessage(msg, text) {
     if (this.busy) return;
     const dbId = msg.dataset.dbId;
+    if (dbId && this.conversationId) {
+      this.busy = true;
+      setBusy(true);
+      try {
+        await api(`/api/conversations/${this.conversationId}/messages/after/${dbId}`, { method: "DELETE" });
+      } catch (err) {
+        toast(err.message, "error");
+        return;
+      } finally {
+        this.busy = false;
+        setBusy(false);
+      }
+    }
     // Truncate: remove this message and everything after, put text in composer
     const msgs = [...this.streamEl.querySelectorAll(".message")];
     const idx = msgs.indexOf(msg);
@@ -387,14 +401,10 @@ export class ChatApp {
     this.input.value = text;
     this.#autosize();
     this.input.focus();
-    // Server-side truncate if we have ids
-    if (dbId && this.conversationId) {
-      api(`/api/conversations/${this.conversationId}/messages/after/${dbId}`, { method: "DELETE" }).catch(() => {});
-    }
     toast("Edit your message and resend");
   }
 
-  #regenerate(msg) {
+  async #regenerate(msg) {
     if (this.busy) return;
     // Find the last user message before this assistant
     const msgs = [...this.streamEl.querySelectorAll(".message")];
@@ -409,13 +419,23 @@ export class ChatApp {
     if (!lastUser) return;
     const text = lastUser.querySelector(".message__content").textContent;
     const dbId = lastUser.dataset.dbId;
+    if (dbId && this.conversationId) {
+      this.busy = true;
+      setBusy(true);
+      try {
+        await api(`/api/conversations/${this.conversationId}/messages/after/${dbId}`, { method: "DELETE" });
+      } catch (err) {
+        toast(err.message, "error");
+        return;
+      } finally {
+        this.busy = false;
+        setBusy(false);
+      }
+    }
     // Remove this assistant message and everything after
     for (let i = idx; i < msgs.length; i++) msgs[i].remove();
-    this.history.pop(); // remove last assistant from history
-    if (dbId && this.conversationId) {
-      api(`/api/conversations/${this.conversationId}/messages/after/${dbId}`, { method: "DELETE" }).catch(() => {});
-      // keep user message — delete only after it: re-add user is already in DB; use regen by deleting after user then resending
-    }
+    this.history = this.history.slice(0, msgs.indexOf(lastUser));
+    lastUser.dataset.dbId = "";
     this.#beginAssistant(text);
   }
 
@@ -505,6 +525,10 @@ export class ChatApp {
 
     switch (event) {
       case "meta":
+        if (data.user_message_id) {
+          const users = this.streamEl.querySelectorAll(".message--user");
+          if (users.length) users[users.length - 1].dataset.dbId = data.user_message_id;
+        }
         if (data.conversation_id) {
           this.conversationId = data.conversation_id;
           const title = a.userMessage.slice(0, 60);
@@ -524,6 +548,12 @@ export class ChatApp {
       case "sources":
         this.#renderSources(data.sources || []);
         break;
+
+      case "error": {
+        const pane = a.root.querySelector(`.compare__content[data-slot="${data.slot}"]`);
+        if (pane) pane.textContent = data.message || "Model failed.";
+        break;
+      }
 
       case "token": {
         if (a.isCompare) {
@@ -680,6 +710,7 @@ export class ChatApp {
     toast(message, "error");
     const a = this.current;
     if (!a) return;
+    a.error = true;
     const holder = a.isCompare ? a.root.querySelector(".compare") : a.content;
     const err = el("div", "message message--error");
     err.style.marginTop = "8px";
@@ -706,7 +737,7 @@ export class ChatApp {
         }, 800);
       }
       if (!a.isCompare) {
-        if (!a.hasContent && !a.buffer) {
+        if (!a.hasContent && !a.buffer && !a.error) {
           a.content.innerHTML = info?.aborted
             ? "<p><em>Stopped.</em></p>"
             : "<p><em>Request ended without a response.</em></p>";
@@ -728,7 +759,7 @@ export class ChatApp {
       const token = localStorage.getItem("nyvexa_token");
       const resp = await fetch("/api/files/upload", {
         method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        headers: { "X-Nyvexa-Request": "1", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: form,
       });
       if (!resp.ok) {

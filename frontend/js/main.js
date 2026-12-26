@@ -49,6 +49,7 @@ async function showAuth({ googleEnabled = true } = {}) {
   const overlay = document.getElementById("auth-overlay");
   if (!overlay) return;
   overlay.hidden = false;
+  document.getElementById("app").inert = true;
 
   const googleBtn = document.getElementById("google-btn");
   if (googleBtn) {
@@ -83,17 +84,18 @@ async function showAuth({ googleEnabled = true } = {}) {
       const body = mode === "signup" ? { email, password, name } : { email, password };
       const data = await fetch(path, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Nyvexa-Request": "1" },
         body: JSON.stringify(body),
       }).then(async (r) => {
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.detail || j.error || `Request failed (${r.status})`);
         return j;
       });
-      setToken(data.token);
+      setToken("");
       sessionStorage.removeItem("nyvexa_reauth");
       localStorage.setItem("nyvexa_user", data.user?.email || "");
       overlay.hidden = true;
+      document.getElementById("app").inert = false;
       bootApp(data.user);
     } catch (err) {
       if (errorEl) {
@@ -257,13 +259,14 @@ async function ensureAuth() {
     /* fall through to login */
   }
 
-  // Already logged in with a valid token?
-  if (getToken() && status.user) {
+  // A legacy bearer session is converted to a cookie by the status endpoint.
+  if (status.user) {
+    setToken("");
     sessionStorage.removeItem("nyvexa_reauth");
     return status.user;
   }
 
-  // Returning from Google OAuth sets token in localStorage via callback page
+  // Clear an expired legacy bearer session.
   if (getToken() && !status.user) {
     try {
       const me = await api("/api/auth/me");

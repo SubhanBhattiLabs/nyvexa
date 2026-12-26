@@ -25,5 +25,19 @@ services:
       - "127.0.0.1:6379:6379"
     restart: unless-stopped
 
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: nyvexa
+      POSTGRES_USER: nyvexa
+      POSTGRES_PASSWORD: local-dev-change-me
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - nyvexa-postgres:/var/lib/postgresql/data
+    restart: unless-stopped
+
 volumes:
   nyvexa-data:
+  nyvexa-postgres:

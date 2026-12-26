@@ -19,12 +19,12 @@
 </head>
 <body>
   <!-- Auth overlay: email signup/login + Google -->
-  <div class="auth" id="auth-overlay" hidden>
+  <div class="auth" id="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title" hidden>
     <div class="auth__card">
       <div class="auth__logo" aria-hidden="true">
         <div class="brand-mark brand-mark--lg">N</div>
       </div>
-      <h2 class="auth__title">Nyvexa</h2>
+      <h2 class="auth__title" id="auth-title">Nyvexa</h2>
       <p class="auth__sub" id="auth-sub">Sign in to continue</p>
 
       <div class="auth__tabs" role="tablist">
@@ -50,7 +50,7 @@
         <input class="auth__input" type="text" id="auth-name" placeholder="Name (optional)" autocomplete="name" hidden />
         <button class="btn btn--send auth__submit" type="submit" id="auth-submit">Log in</button>
       </form>
-      <p class="auth__error" id="auth-error" hidden></p>
+      <p class="auth__error" id="auth-error" role="alert" hidden></p>
       <p class="auth__hint">By continuing you agree to use Nyvexa responsibly.</p>
     </div>
   </div>
@@ -146,7 +146,7 @@
         </div>
       </header>
 
-      <main class="chat" id="chat" aria-live="polite">
+      <main class="chat" id="chat" aria-label="Conversation">
         <div class="chat__stream" id="chat-stream">
           <section class="welcome" id="welcome">
             <div class="welcome__logo" aria-hidden="true">N</div>
@@ -176,7 +176,7 @@
           </div>
           <div class="composer__bar">
             <div class="composer__tools">
-              <span class="composer__hint" id="status-hint">Shift + Enter for a new line</span>
+              <span class="composer__hint" id="status-hint" role="status" aria-live="polite">Shift + Enter for a new line</span>
               <label class="field field--mode">
                 <select class="field__select" id="mode-select" aria-label="Select mode">
                   <option value="auto" selected>Auto</option>

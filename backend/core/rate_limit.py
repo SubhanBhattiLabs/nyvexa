@@ -40,6 +40,11 @@ class RateLimiter:
     def _allow_memory(self, key: str) -> bool:
         now = time.monotonic()
         with self._lock:
+            if len(self._hits) > 10000:
+                cutoff = now - self.window
+                for old_key in [k for k, hits in self._hits.items()
+                                if not hits or hits[-1] <= cutoff]:
+                    self._hits.pop(old_key, None)
             bucket = self._hits[key]
             while bucket and now - bucket[0] > self.window:
                 bucket.popleft()
@@ -49,18 +54,22 @@ class RateLimiter:
             return True
 
     def _allow_redis(self, key: str) -> bool:
-        """Sliding window via sorted set."""
+        """Atomic sliding window. Rejected requests do not extend the lockout."""
         try:
             now = time.time()
             rkey = f"nyvexa:rl:{key}"
-            pipe = self._redis.pipeline()
-            pipe.zremrangebyscore(rkey, 0, now - self.window)
-            pipe.zadd(rkey, {f"{now}:{os.urandom(4).hex()}": now})
-            pipe.zcard(rkey)
-            pipe.expire(rkey, int(self.window) + 5)
-            results = pipe.execute()
-            count = results[2]
-            return count <= self.max_requests
+            member = f"{now}:{os.urandom(8).hex()}"
+            script = """
+                redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+                if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then return 0 end
+                redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+                redis.call('EXPIRE', KEYS[1], ARGV[5])
+                return 1
+            """
+            return bool(self._redis.eval(
+                script, 1, rkey, now - self.window, now, member, self.max_requests,
+                int(self.window) + 5,
+            ))
         except Exception:
             return self._allow_memory(key)
 

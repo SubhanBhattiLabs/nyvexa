@@ -23,6 +23,7 @@ import os
 import shutil
 import sqlite3
 from pathlib import Path
+from threading import Lock
 
 from backend import db
 
@@ -32,7 +33,20 @@ DATASET_ID = os.getenv("HF_DATASET_ID", "").strip()
 REMOTE_DB = "nyvexa.db.gz"
 PUSH_INTERVAL = int(os.getenv("NYVEXA_HF_PUSH_INTERVAL", "90"))
 
-_last_pushed_mtime = 0.0
+_last_pushed_mtime: tuple | None = None
+_push_lock = Lock()
+
+
+def _db_signature() -> tuple:
+    """Include WAL changes, which may not update the main database file."""
+    def stat(path: Path):
+        try:
+            info = path.stat()
+            return info.st_mtime_ns, info.st_size
+        except FileNotFoundError:
+            return None
+
+    return stat(db.DB_PATH), stat(Path(str(db.DB_PATH) + "-wal"))
 
 
 def _token() -> str:
@@ -40,7 +54,7 @@ def _token() -> str:
 
 
 def enabled() -> bool:
-    return bool(DATASET_ID and _token())
+    return bool(not db.DATABASE_URL and DATASET_ID and _token())
 
 
 def _api():
@@ -81,11 +95,16 @@ def snapshot_gz() -> Path:
 
 def push_db(force: bool = False) -> bool:
     """Upload DB snapshot to the dataset if it changed. Returns True if pushed."""
-    global _last_pushed_mtime
     if not enabled():
         return False
+    with _push_lock:
+        return _push_db_locked(force)
+
+
+def _push_db_locked(force: bool) -> bool:
+    global _last_pushed_mtime
     try:
-        mtime = db.DB_PATH.stat().st_mtime_ns
+        mtime = _db_signature()
         if not force and mtime == _last_pushed_mtime:
             return False
         gz = snapshot_gz()
@@ -110,6 +129,7 @@ def push_db(force: bool = False) -> bool:
 
 def pull_db() -> bool:
     """Restore DB from dataset on fresh boots. Returns True if restored."""
+    global _last_pushed_mtime
     if not enabled():
         return False
     if _local_users() > 0:
@@ -123,21 +143,26 @@ def pull_db() -> bool:
     except Exception as exc:
         log.info("no remote DB to restore: %s", exc)
         return False
+    restore = db.DB_PATH.with_suffix(".db.restore")
     try:
-        with gzip.open(cached, "rb") as fin, open(db.DB_PATH, "wb") as fout:
+        with gzip.open(cached, "rb") as fin, open(restore, "wb") as fout:
             shutil.copyfileobj(fin, fout)
-        # integrity check before we trust it
-        conn = sqlite3.connect(db.DB_PATH)
+        conn = sqlite3.connect(restore)
         try:
-            conn.execute("PRAGMA integrity_check").fetchone()
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("Invalid database snapshot")
+            conn.execute("SELECT id FROM users LIMIT 1").fetchone()
         finally:
             conn.close()
-        _last_pushed_mtime = db.DB_PATH.stat().st_mtime_ns
+        os.replace(restore, db.DB_PATH)
+        _last_pushed_mtime = _db_signature()
         log.info("restored DB from %s", DATASET_ID)
         return True
     except Exception as exc:
         log.warning("DB restore failed (keeping local): %s", exc)
         return False
+    finally:
+        restore.unlink(missing_ok=True)
 
 
 async def sync_loop() -> None:

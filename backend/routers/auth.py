@@ -6,17 +6,19 @@ import re
 import secrets
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from backend import db
 from backend.core.auth import (
+    SESSION_COOKIE,
     google_auth_url,
     google_configured,
     google_exchange_code,
     issue_session,
     redirect_uri_for,
+    set_session_cookie,
     upsert_google_user,
 )
 
@@ -49,12 +51,14 @@ def _public_user(user: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.get("/status")
-async def status(request: Request) -> dict[str, Any]:
+async def status(request: Request, response: Response) -> dict[str, Any]:
     from backend.core.auth import extract_token
 
     token = extract_token(request)
     user_id = db.token_user(token) if token else None
     user = db.get_user(user_id) if user_id else None
+    if user and request.headers.get("authorization", "").lower().startswith("bearer "):
+        set_session_cookie(response, request, token)
     return {
         "auth_required": True,
         "google_enabled": google_configured(),
@@ -63,7 +67,7 @@ async def status(request: Request) -> dict[str, Any]:
 
 
 @router.post("/signup")
-async def signup(body: SignupBody) -> dict[str, Any]:
+async def signup(body: SignupBody, request: Request, response: Response) -> dict[str, Any]:
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(400, "Enter a valid email address")
@@ -71,13 +75,20 @@ async def signup(body: SignupBody) -> dict[str, Any]:
         raise HTTPException(400, f"Password must be at least {MIN_PASSWORD} characters")
     if db.get_user_by_email(email):
         raise HTTPException(409, "An account with this email already exists — try logging in")
-    user = db.create_user(email=email, password=body.password, name=body.name)
+    try:
+        user = db.create_user(email=email, password=body.password, name=body.name)
+    except Exception as exc:
+        if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+            raise HTTPException(409, "An account with this email already exists — try logging in") from exc
+        raise
     token = issue_session(user["id"])
-    return {"token": token, "user": _public_user(user)}
+    set_session_cookie(response, request, token)
+    return {**({"token": token} if request.headers.get("x-nyvexa-request") != "1" else {}),
+            "user": _public_user(user)}
 
 
 @router.post("/login")
-async def login(body: LoginBody) -> dict[str, Any]:
+async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
     user = db.get_user_by_email(body.email)
     if not user or not user.get("password_hash"):
         raise HTTPException(401, "Invalid email or password")
@@ -90,16 +101,20 @@ async def login(body: LoginBody) -> dict[str, Any]:
         except Exception:
             pass  # never fail a valid login over a rehash
     token = issue_session(user["id"])
-    return {"token": token, "user": _public_user(user)}
+    set_session_cookie(response, request, token)
+    return {**({"token": token} if request.headers.get("x-nyvexa-request") != "1" else {}),
+            "user": _public_user(user)}
 
 
 @router.post("/logout")
-async def logout(request: Request) -> dict[str, Any]:
+async def logout(request: Request, response: Response) -> dict[str, Any]:
     from backend.core.auth import extract_token
 
     token = extract_token(request)
     if token:
         db.revoke_token(token)
+    response.delete_cookie(SESSION_COOKIE, path="/", samesite="lax",
+                           secure=request.url.scheme == "https")
     return {"ok": True}
 
 
@@ -179,24 +194,10 @@ async def google_callback(
         )
 
     _log_google("ok", user.get("email", ""), f"google_sub={profile.get('sub', '')}")
-    # Token delivered via a short-lived bridge page (never appears in server logs
-    # or the final URL); redirect stays on the caller's origin.
-    return done(
-        HTMLResponse(
-            f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nyvexa</title>
-        <script>
-          try {{
-            localStorage.setItem("nyvexa_token", {token!r});
-            localStorage.setItem("nyvexa_user", {user["email"]!r});
-            sessionStorage.removeItem("nyvexa_reauth");
-            sessionStorage.removeItem("nyvexa_auth_msg");
-          }} catch (e) {{}}
-          window.location.replace({origin!r});
-        </script></head><body style="{_BODY_STYLE}">
-        <p>Signing you in…</p></body></html>""",
-            status_code=200,
-        )
-    )
+    response = RedirectResponse("/", status_code=303)
+    set_session_cookie(response, request, token)
+    response.delete_cookie(OAUTH_STATE_COOKIE, samesite="lax")
+    return response
 
 
 def _log_google(event: str, email: str | None, detail: str) -> None:
@@ -215,7 +216,7 @@ def _redirect_html(app_url: str, ok: bool, message: str) -> HTMLResponse:
         f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nyvexa</title>
         <script>
           sessionStorage.setItem("nyvexa_auth_msg", {payload});
-          window.location.replace({app_url!r});
+          window.location.replace("/");
         </script></head><body style="{_BODY_STYLE}">
         <p>{message}</p></body></html>"""
     )

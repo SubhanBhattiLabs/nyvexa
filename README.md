@@ -121,7 +121,9 @@ export HF_TOKEN=hf_…                    # HF token with write access
 ## Development
 
 ```bash
-.venv/bin/python -m pytest backend/tests/ -q   # 72 tests (API + security + routing/perf; mocked LLM/search, no network)
+.venv/bin/python -m pytest backend/tests/ -q   # API, security, routing, RAG and database tests
+.venv/bin/ruff check backend/ tests/           # lint
+node --test frontend/tests/streaming.test.mjs  # SSE client tests
 .venv/bin/ruff check backend/                  # lint (config in ruff.toml)
 node --check frontend/js/main.js               # JS syntax
 ```
@@ -131,7 +133,7 @@ node --check frontend/js/main.js               # JS syntax
 ```
 backend/
   main.py            app, middleware, static
-  db.py              SQLite: users, sessions, conversations, RAG (+ legacy migration)
+  db.py              SQLite or PostgreSQL: users, sessions, conversations and RAG
   core/              config (providers), auth (sessions/OAuth), rate_limit, context
   routers/           auth, chat (SSE), history, files
   services/          llm (multi-provider), research, agent, tools, rag, websearch, fetcher
@@ -143,7 +145,7 @@ frontend/
 
 ### API surface
 
-All `/api/*` routes require `Authorization: Bearer <token>` except: `/api/auth/{signup,login,google,google/callback,status}`, `/api/health`, `/api/models`. Query-string tokens (`?token=`) are intentionally not accepted.
+Protected `/api/*` routes accept browser sessions through HttpOnly cookies and programmatic sessions through `Authorization: Bearer <token>`. Browser mutations include the CSRF request header. Query-string tokens (`?token=`) are not accepted.
 
 SSE example:
 
@@ -156,6 +158,11 @@ curl -N -X POST localhost:8300/api/chat \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"message":"hello","mode":"chat"}'
 ```
+
+## Deployment and security improvements
+
+See [Operations and testing](docs/operations.md) for cookie sessions, isolated Python execution,
+PostgreSQL migration, retrieval privacy, metrics and browser tests.
 
 ## Community
 

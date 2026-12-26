@@ -19,7 +19,6 @@ export class SSEClient {
   abort() {
     if (this.controller) {
       this.controller.abort();
-      this.controller = null;
     }
   }
 
@@ -36,18 +35,21 @@ export class SSEClient {
         headers: {
           "Content-Type": "application/json",
           Accept: "text/event-stream",
+          "X-Nyvexa-Request": "1",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
     } catch (err) {
+      if (this.controller !== controller) return;
       this.controller = null;
       if (err.name === "AbortError") {
         this.onEnd({ aborted: true });
         return;
       }
       this.onError("Network error — is the server running?");
+      this.onEnd({ aborted: false });
       return;
     }
 
@@ -65,8 +67,10 @@ export class SSEClient {
       } catch {
         /* keep default */
       }
+      if (this.controller !== controller) return;
       this.controller = null;
       this.onError(detail);
+      this.onEnd({ aborted: false });
       return;
     }
 
@@ -78,18 +82,19 @@ export class SSEClient {
     try {
       for (;;) {
         const { done, value } = await reader.read();
+        if (this.controller !== controller) return;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        let sep;
-        while ((sep = buffer.indexOf("\n\n")) !== -1) {
-          const frame = buffer.slice(0, sep);
-          buffer = buffer.slice(sep + 2);
+        let separator;
+        while ((separator = /\r?\n\r?\n/.exec(buffer))) {
+          const frame = buffer.slice(0, separator.index);
+          buffer = buffer.slice(separator.index + separator[0].length);
           const parsed = this.#parseFrame(frame);
           if (!parsed) continue;
           const { event, data } = parsed;
-          if (event === "done") sawDone = true;
-          if (event === "error") {
+          if (event === "done" && !data.slot) sawDone = true;
+          if (event === "error" && !data.slot) {
             this.onError(data.message || "Unknown error");
             continue;
           }
@@ -101,15 +106,17 @@ export class SSEClient {
         this.onError("Stream interrupted unexpectedly.");
       }
     } finally {
-      this.controller = null;
-      this.onEnd({ aborted: !sawDone && !controller.signal.aborted ? false : controller.signal.aborted });
+      if (this.controller === controller) {
+        this.controller = null;
+        this.onEnd({ aborted: controller.signal.aborted, completed: sawDone });
+      }
     }
   }
 
   #parseFrame(frame) {
     let event = "message";
     const dataLines = [];
-    for (const line of frame.split("\n")) {
+    for (const line of frame.split(/\r?\n/)) {
       if (line.startsWith("event:")) event = line.slice(6).trim();
       else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
     }
