@@ -159,6 +159,31 @@ class TestChatSSE:
         assert "token" in events
         assert "done" in events
 
+    def test_stream_ids_match_saved_messages(self, client, monkeypatch):
+        import json
+
+        import backend.routers.chat as chat_mod
+
+        async def fake_run(client, settings, q, h, m, emit, rag_context=""):
+            yield "answer"
+            await emit("done", {"mode": "chat", "usage": {"total_tokens": 3}})
+
+        monkeypatch.setattr(chat_mod, "run_chat_only", fake_run)
+        response = client.post("/api/chat", json={"message": "hello", "mode": "chat"})
+        events = {}
+        for frame in response.text.split("\n\n"):
+            lines = frame.splitlines()
+            if len(lines) == 2:
+                events[lines[0].removeprefix("event: ")] = json.loads(lines[1].removeprefix("data: "))
+        meta, done = events["meta"], events["done"]
+        messages = client.get(f"/api/conversations/{meta['conversation_id']}").json()["messages"]
+        assert [m["id"] for m in messages] == [meta["user_message_id"], done["assistant_message_id"]]
+        assert done["usage"]["total_tokens"] == 3
+        removed = client.delete(
+            f"/api/conversations/{meta['conversation_id']}/messages/after/{meta['user_message_id']}"
+        )
+        assert removed.json()["removed"] == 2
+
     def test_research_mode(self, client, monkeypatch):
         import backend.routers.chat as chat_mod
 

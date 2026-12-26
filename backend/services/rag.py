@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from collections import Counter
@@ -14,11 +15,14 @@ from backend.services.llm import create_client
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 200
 TOP_K = 5
+EMBEDDING_MODEL = "openai/text-embedding-3-small"
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    if size <= 0 or not 0 <= overlap < size:
+        raise ValueError("Require 0 <= overlap < size")
     text = text.strip()
     if not text:
         return []
@@ -46,7 +50,7 @@ def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) 
                 buf = ""
     if buf:
         chunks.append(buf)
-    return [c for c in chunks if len(c.strip()) > 40]
+    return [c for c in chunks if c.strip()]
 
 
 def _tokens(text: str) -> list[str]:
@@ -69,20 +73,24 @@ def _lexical_score(query: str, doc: str) -> float:
 
 async def _embed(texts: list[str]) -> list[list[float]] | None:
     settings = get_settings()
-    if not settings.configured:
+    if not settings.openrouter_configured:
         return None
     try:
-        client = create_client(settings)
-        resp = await client.embeddings.create(
-            model="openai/text-embedding-3-small",
-            input=texts[:64],
-        )
-        return [d.embedding for d in resp.data]
+        async with create_client(settings, provider="openrouter") as client:
+            resp = await client.embeddings.create(
+                model=EMBEDDING_MODEL, input=texts, timeout=8,
+            )
+        ordered = sorted(resp.data, key=lambda item: item.index)
+        if [item.index for item in ordered] != list(range(len(texts))):
+            return None
+        return [item.embedding for item in ordered]
     except Exception:
         return None
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b, strict=False))
     na = math.sqrt(sum(x * x for x in a)) or 1e-9
     nb = math.sqrt(sum(y * y for y in b)) or 1e-9
@@ -123,48 +131,32 @@ async def retrieve(query: str, top_k: int = TOP_K, user_id: str | None = None) -
     if not chunks:
         return []
 
-    texts = [c["text"] for c in chunks]
+    lexical = [_lexical_score(query, c["text"]) for c in chunks]
+    semantic = [0.0] * len(chunks)
+    if get_settings().openrouter_configured:
+        cached = db.chunk_embeddings(uid, EMBEDDING_MODEL)
+        # Bound first-query embedding cost. Prioritize lexically relevant chunks.
+        missing = sorted((c for c in chunks if c["id"] not in cached),
+                         key=lambda c: _lexical_score(query, c["text"]), reverse=True)[:256]
+        batches = [missing[i:i + 64] for i in range(0, len(missing), 64)]
+        vectors = await asyncio.gather(*(_embed([c["text"] for c in batch]) for batch in batches),
+                                       _embed([query]))
+        for batch, embedded in zip(batches, vectors[:-1], strict=True):
+            if embedded and len(embedded) == len(batch):
+                new = {c["id"]: vector for c, vector in zip(batch, embedded, strict=True)}
+                db.save_chunk_embeddings(uid, EMBEDDING_MODEL, new)
+                cached.update(new)
+        if vectors[-1]:
+            semantic = [_cosine(vectors[-1][0], cached[c["id"]]) if c["id"] in cached else 0.0
+                        for c in chunks]
 
-    # Try embeddings for corpus (cap for cost) then query
-    embeddings = None
-    if len(texts) <= 256:
-        embeddings = await _embed(texts)
-
-    if embeddings:
-        q_emb = await _embed([query])
-        if q_emb:
-            scored = sorted(
-                zip(chunks, embeddings, strict=False),
-                key=lambda pair: _cosine(q_emb[0], pair[1]),
-                reverse=True,
-            )
-            return [
-                {
-                    "file": c["name"],
-                    "chunk_index": c["idx"],
-                    "text": c["text"][:1500],
-                    "score": round(_cosine(q_emb[0], emb), 4),
-                }
-                for c, emb in scored[:top_k]
-            ]
-
-    # Lexical fallback
-    scored = sorted(
-        chunks,
-        key=lambda c: _lexical_score(query, c["text"]),
-        reverse=True,
-    )
-    results = []
-    for c in scored[:top_k]:
-        s = _lexical_score(query, c["text"])
-        if s <= 0:
-            continue
-        results.append(
-            {
-                "file": c["name"],
-                "chunk_index": c["idx"],
-                "text": c["text"][:1500],
-                "score": round(s, 4),
-            }
-        )
-    return results
+    # Reciprocal rank fusion keeps exact matches useful alongside semantic matches.
+    scores = [0.0] * len(chunks)
+    for values in (lexical, semantic):
+        for rank, index in enumerate(sorted(range(len(chunks)), key=values.__getitem__, reverse=True), 1):
+            if values[index] > 0:
+                scores[index] += 1 / (60 + rank)
+    ranked = sorted(range(len(chunks)), key=scores.__getitem__, reverse=True)
+    return [{"file": chunks[i]["name"], "chunk_index": chunks[i]["idx"],
+             "text": chunks[i]["text"][:1500], "score": round(scores[i], 6)}
+            for i in ranked[:top_k] if scores[i] > 0]

@@ -16,6 +16,7 @@ from backend import db
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+SESSION_COOKIE = "nyvexa_session"
 
 PUBLIC_PATHS = {
     "/api/auth/login",
@@ -50,11 +51,22 @@ def redirect_uri_for(request: Request) -> str:
 
 
 def extract_token(request: Request) -> str:
-    """Bearer header only — query-string tokens leak via URLs/logs/referers."""
+    """Accept explicit bearer credentials or the browser session cookie."""
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return ""
+    if "authorization" in request.headers:
+        return ""
+    return request.cookies.get(SESSION_COOKIE, "")
+
+
+def set_session_cookie(response, request: Request, token: str) -> None:
+    from backend.db import TOKEN_TTL_SECONDS
+
+    response.set_cookie(
+        SESSION_COOKIE, token, max_age=TOKEN_TTL_SECONDS, httponly=True,
+        secure=request.url.scheme == "https", samesite="lax", path="/",
+    )
 
 
 def get_request_user(request: Request) -> dict | None:
@@ -113,6 +125,8 @@ async def google_exchange_code(code: str, redirect_uri: str) -> dict:
         if userinfo_resp.status_code != 200:
             raise ValueError(f"Google userinfo failed ({userinfo_resp.status_code})")
         info = userinfo_resp.json()
+        if info.get("email_verified") is not True or not info.get("sub"):
+            raise ValueError("Google account identity is not verified")
         email = (info.get("email") or "").strip().lower()
         if not email:
             raise ValueError("Google account has no email")
@@ -148,6 +162,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable):
         path = request.url.path
+        if (request.method not in {"GET", "HEAD", "OPTIONS"}
+                and SESSION_COOKIE in request.cookies
+                and "authorization" not in request.headers
+                and request.headers.get("x-nyvexa-request") != "1"):
+            return JSONResponse(status_code=403, content={"error": "CSRF check failed"})
         if not path.startswith("/api/"):
             return await call_next(request)
         if path in PUBLIC_PATHS:

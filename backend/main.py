@@ -7,17 +7,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend import db
 from backend.core.auth import AuthMiddleware
 from backend.core.config import get_settings
+from backend.core.metrics import RequestMetricsMiddleware, render_metrics
 from backend.core.rate_limit import RateLimiter, RateLimitMiddleware
 from backend.routers.auth import router as auth_router
 from backend.routers.chat import router as chat_router
@@ -188,3 +191,12 @@ async def service_worker() -> FileResponse:
 # Added last on purpose: add_middleware prepends, so this is the outermost layer
 # (the 413 short-circuit happens before any other middleware runs).
 app.add_middleware(BodyLimitMiddleware, max_bytes=6 * 1024 * 1024)
+app.add_middleware(RequestMetricsMiddleware)
+
+
+@app.get("/api/metrics", include_in_schema=False)
+async def metrics(request: Request) -> PlainTextResponse:
+    key = os.getenv("NYVEXA_METRICS_KEY", "")
+    if not key or not secrets.compare_digest(key, request.headers.get("x-metrics-key", "")):
+        raise HTTPException(404, "Not found")
+    return PlainTextResponse(render_metrics(), media_type="text/plain; version=0.0.4")
